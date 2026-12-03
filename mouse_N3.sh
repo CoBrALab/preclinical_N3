@@ -304,13 +304,46 @@ lsq12_to_lsq6() {
   local input=$1
   local output=$2
 
-  local tmpdir=$(mktemp -d)
-
-  param2xfm $(xfm2param ${input} | grep -E 'scale|shear') ${tmpdir}/scaleshear.xfm
-  xfminvert ${tmpdir}/scaleshear.xfm ${tmpdir}/unscaleshear.xfm
-  xfmconcat ${input} ${tmpdir}/unscaleshear.xfm ${output}
-
-  rm -rf ${tmpdir}
+  # Extract the nearest proper rigid transform (A = R*P via Newton-Schulz polar
+  # decomposition) so ±90°/180° scans never hit Euler gimbal lock in xfm2param.
+  awk '
+  /Linear_Transform/ { in_mat = 1; next }
+  in_mat && NF >= 4 {
+    gsub(/;/, "", $0)
+    r++
+    a[r,1]=$1+0; a[r,2]=$2+0; a[r,3]=$3+0; t[r]=$4+0
+    if (r == 3) in_mat = 0
+  }
+  END {
+    if (r != 3) exit 1
+    fn = 0
+    for (i=1;i<=3;i++) for (j=1;j<=3;j++) fn += a[i,j]*a[i,j]
+    sc = sqrt(fn / 3.0)
+    if (sc <= 0) exit 1
+    for (i=1;i<=3;i++) for (j=1;j<=3;j++) R[i,j] = a[i,j] / sc
+    for (iter=1; iter<=20; iter++) {
+      c[1,1] =  (R[2,2]*R[3,3] - R[2,3]*R[3,2])
+      c[1,2] = -(R[2,1]*R[3,3] - R[2,3]*R[3,1])
+      c[1,3] =  (R[2,1]*R[3,2] - R[2,2]*R[3,1])
+      c[2,1] = -(R[1,2]*R[3,3] - R[1,3]*R[3,2])
+      c[2,2] =  (R[1,1]*R[3,3] - R[1,3]*R[3,1])
+      c[2,3] = -(R[1,1]*R[3,2] - R[1,2]*R[3,1])
+      c[3,1] =  (R[1,2]*R[2,3] - R[1,3]*R[2,2])
+      c[3,2] = -(R[1,1]*R[2,3] - R[1,3]*R[2,1])
+      c[3,3] =  (R[1,1]*R[2,2] - R[1,2]*R[2,1])
+      det = R[1,1]*c[1,1] + R[1,2]*c[1,2] + R[1,3]*c[1,3]
+      if (det == 0) exit 1
+      for (i=1;i<=3;i++) for (j=1;j<=3;j++) R[i,j] = 0.5 * (R[i,j] + c[i,j] / det)
+    }
+    print "MNI Transform File"
+    print "%Polar-decomposition LSQ6 transform"
+    print ""
+    print "Transform_Type = Linear;"
+    print "Linear_Transform ="
+    printf " %.15g %.15g %.15g %.15g\n", R[1,1], R[1,2], R[1,3], t[1]
+    printf " %.15g %.15g %.15g %.15g\n", R[2,1], R[2,2], R[2,3], t[2]
+    printf " %.15g %.15g %.15g %.15g;\n", R[3,1], R[3,2], R[3,3], t[3]
+  }' "${input}" > "${output}"
 }
 
 # Iterative multi-scale N3 implementation
@@ -373,6 +406,17 @@ hierarchical_N3() {
 MODEL=${_arg_model}
 MODELMASK=${_arg_model_mask}
 
+if [[ "${MODEL}" == *.nii || "${MODEL}" == *.nii.gz || "${MODEL}" == *.nrrd ]]; then
+  ConvertImage 3 "${MODEL}" "${tmpdir}/model_input.nii.gz"
+  nii2mnc -quiet "${tmpdir}/model_input.nii.gz" "${tmpdir}/model_input.mnc"
+  MODEL="${tmpdir}/model_input.mnc"
+fi
+if [[ "${MODELMASK}" == *.nii || "${MODELMASK}" == *.nii.gz || "${MODELMASK}" == *.nrrd ]]; then
+  ConvertImage 3 "${MODELMASK}" "${tmpdir}/model_mask_input.nii.gz"
+  nii2mnc -quiet "${tmpdir}/model_mask_input.nii.gz" "${tmpdir}/model_mask_input.mnc"
+  MODELMASK="${tmpdir}/model_mask_input.mnc"
+fi
+
 if [[ "$_arg_input" == *.nii || "$_arg_input" == *.nii.gz || "$_arg_input" == *.nrrd ]]; then
   ConvertImage 3 ${_arg_input} ${tmpdir}/input.nii.gz
   nii2mnc -quiet ${tmpdir}/input.nii.gz ${tmpdir}/input.mnc
@@ -381,12 +425,49 @@ else
   input=${_arg_input}
 fi
 
-# Calulate a scaling factor for mm from isostep
-dx=$(mincinfo -attvalue xspace:step ${input})
-dy=$(mincinfo -attvalue yspace:step ${input})
-dz=$(mincinfo -attvalue zspace:step ${input})
-scale_factor=$(python -c "print(1.0 / ( ( abs(${dx}) + abs(${dy}) + abs(${dz}) ) / 3.0 ))")
-min_stepsize=$(python -c "print(min(abs(${dx}),abs(${dy}),abs(${dz})))")
+# Prepare registration model and a ~0.45 mm dilated collar mask:
+# - High-resolution atlases (< 0.08 mm, e.g. 40 um DSURQE) are anti-alias downsampled to 0.1 mm
+#   for fast scale-space registration while keeping the full-resolution crisp MODELMASK for
+#   final inverse-warp propagation. Atlases already >= 0.08 mm (e.g. 0.09 mm) are used natively.
+# - The ~0.45 mm dilated collar captures both sides of the high-contrast brain-CSF-skull edge
+#   for masked affine refinement and SyN while excluding jaw, neck, ears, and eyeballs.
+model_dx=$(mincinfo -attvalue xspace:step "${MODEL}")
+model_dy=$(mincinfo -attvalue yspace:step "${MODEL}")
+model_dz=$(mincinfo -attvalue zspace:step "${MODEL}")
+model_min_step=$(awk -v a="${model_dx}" -v b="${model_dy}" -v c="${model_dz}" 'BEGIN{
+  a=(a<0)?-a:a; b=(b<0)?-b:b; c=(c<0)?-c:c
+  m=a; if(b<m)m=b; if(c<m)m=c
+  printf "%.10g", m
+}')
+if awk -v m="${model_min_step}" 'BEGIN{exit !(m < 0.08)}'; then
+  ResampleImage 3 "${MODEL}" "${tmpdir}/model_reg_raw.mnc" 0.1x0.1x0.1 0 4
+  if awk -v mn="$(mincstats -quiet -min "${MODEL}")" 'BEGIN{exit !(mn >= 0)}'; then
+    mincmath -clobber -quiet -clamp -const2 0 Inf "${tmpdir}/model_reg_raw.mnc" "${tmpdir}/model_reg.mnc"
+  else
+    mv -f "${tmpdir}/model_reg_raw.mnc" "${tmpdir}/model_reg.mnc"
+  fi
+  antsApplyTransforms -d 3 -i "${MODELMASK}" -r "${tmpdir}/model_reg.mnc" \
+    -n GenericLabel -o "${tmpdir}/model_mask_reg.mnc"
+  reg_model="${tmpdir}/model_reg.mnc"
+  reg_mask="${tmpdir}/model_mask_reg.mnc"
+else
+  reg_model="${MODEL}"
+  reg_mask="${MODELMASK}"
+fi
+
+reg_dx=$(mincinfo -attvalue xspace:step "${reg_model}")
+reg_dy=$(mincinfo -attvalue yspace:step "${reg_model}")
+reg_dz=$(mincinfo -attvalue zspace:step "${reg_model}")
+read -r model_mask_dil_vox model_mask_r1_vox < <(awk -v a="${reg_dx}" -v b="${reg_dy}" -v c="${reg_dz}" 'BEGIN{
+  a=(a<0)?-a:a; b=(b<0)?-b:b; c=(c<0)?-c:c
+  mean=(a+b+c)/3.0
+  v=int(0.45/mean + 0.5); if(v<1) v=1
+  r1=int(2.0/mean + 0.5); if(r1<1) r1=1
+  print v, r1
+}')
+ThresholdImage 3 "${reg_mask}" "${tmpdir}/model_mask_bin.mnc" 0.5 Inf 1 0
+ImageMath 3 "${tmpdir}/model_mask_dil.mnc" MD "${tmpdir}/model_mask_bin.mnc" "${model_mask_dil_vox}"
+ImageMath 3 "${tmpdir}/model_mask_r1.mnc" MD "${tmpdir}/model_mask_bin.mnc" "${model_mask_r1_vox}"
 
 # Change the slicing direction to be the same as what ITK outputs by default
 mincreshape -dimorder zspace,yspace,xspace +direction ${input} ${tmpdir}/reshape1.mnc
@@ -400,6 +481,58 @@ minc_modify_header -dinsert xspace:direction_cosines=1,0,0 ${tmpdir}/reshape2.mn
 minc_modify_header -dinsert yspace:direction_cosines=0,1,0 ${tmpdir}/reshape2.mnc
 minc_modify_header -dinsert zspace:direction_cosines=0,0,1 ${tmpdir}/reshape2.mnc
 
+# Detect power-of-10 header unit mismatches against the model (e.g. 10x SPM-scaled rodent scans)
+# and normalize working coordinates into true model units so N3 spacing, morphological radii,
+# and MINC-mode antsRegistration operate consistently; original units are restored on output.
+unit_ratio=$(awk \
+  -v f_sz="$(PrintHeader "${reg_model}" 2 | tr -d '[:space:]')" \
+  -v f_sp="$(PrintHeader "${reg_model}" 1 | tr -d '[:space:]')" \
+  -v m_sz="$(PrintHeader "${tmpdir}/reshape2.mnc" 2 | tr -d '[:space:]')" \
+  -v m_sp="$(PrintHeader "${tmpdir}/reshape2.mnc" 1 | tr -d '[:space:]')" '
+BEGIN {
+  split(f_sz, fs, "x"); split(f_sp, fp, "x")
+  split(m_sz, ms, "x"); split(m_sp, mp, "x")
+  gf = (fs[1]*fp[1] * fs[2]*fp[2] * fs[3]*fp[3]) ^ (1.0 / 3.0)
+  gm = (ms[1]*mp[1] * ms[2]*mp[2] * ms[3]*mp[3]) ^ (1.0 / 3.0)
+  r = (gf > 0) ? (gm / gf) : 1.0
+  ur = 1
+  if (r > 3.5 || r < (1.0 / 3.5)) {
+    lr = log(r) / log(10.0)
+    n10 = (lr >= 0) ? int(lr + 0.5) : int(lr - 0.5)
+    d10 = lr - n10
+    if (d10 < 0) d10 = -d10
+    if (n10 != 0 && d10 <= 0.35) ur = 10.0 ^ n10
+  }
+  printf "%.10g", ur
+}')
+
+if [[ "${unit_ratio}" != "1" ]]; then
+  echo "Detected ${unit_ratio}x header unit mismatch relative to model; normalizing working coordinates"
+  for ax in xspace yspace zspace; do
+    ax_step=$(mincinfo -attvalue "${ax}:step" "${tmpdir}/reshape2.mnc")
+    ax_start=$(mincinfo -attvalue "${ax}:start" "${tmpdir}/reshape2.mnc")
+    minc_modify_header -dinsert "${ax}:step=$(awk -v v="${ax_step}" -v u="${unit_ratio}" 'BEGIN{printf "%.10g", v / u}')" "${tmpdir}/reshape2.mnc"
+    minc_modify_header -dinsert "${ax}:start=$(awk -v v="${ax_start}" -v u="${unit_ratio}" 'BEGIN{printf "%.10g", v / u}')" "${tmpdir}/reshape2.mnc"
+  done
+fi
+
+# Calculate a scaling factor for mm from voxel step
+dx=$(mincinfo -attvalue xspace:step ${tmpdir}/reshape2.mnc)
+dy=$(mincinfo -attvalue yspace:step ${tmpdir}/reshape2.mnc)
+dz=$(mincinfo -attvalue zspace:step ${tmpdir}/reshape2.mnc)
+scale_factor=$(awk -v a="${dx}" -v b="${dy}" -v c="${dz}" 'BEGIN{
+  a=(a<0)?-a:a; b=(b<0)?-b:b; c=(c<0)?-c:c
+  printf "%.10g", 1.0 / ((a + b + c) / 3.0)
+}')
+min_stepsize=$(awk -v a="${dx}" -v b="${dy}" -v c="${dz}" 'BEGIN{
+  a=(a<0)?-a:a; b=(b<0)?-b:b; c=(c<0)?-c:c
+  m=a; if(b<m)m=b; if(c<m)m=c
+  printf "%.10g", m
+}')
+pad_1p5=$(awk -v sf="${scale_factor}" 'BEGIN{v=int(sf*1.5 + 0.5); if(v<1)v=1; print v}')
+pad_5=$(awk -v sf="${scale_factor}" 'BEGIN{v=int(sf*5 + 0.5); if(v<1)v=1; print v}')
+fg_dil=$(awk -v sf="${scale_factor}" 'BEGIN{v=int(sf*0.2 + 0.5); if(v<1)v=1; print v}')
+
 # Check if input image is zero-centered
 if [[ $(calc "$(mincstats -quiet -floor 0 -percent ${tmpdir}/reshape2.mnc) < 50") == 1 ]]; then
   echo "Input file appears to be zero-centered, skipping clamping"
@@ -411,7 +544,7 @@ else
 fi
 
 # Pad a little bit to avoid edge effects
-volpad -distance $(calc "int(${scale_factor}*1.5)") ${tmpdir}/norm_input.mnc ${tmpdir}/norm_input_padded.mnc
+volpad -distance ${pad_1p5} ${tmpdir}/norm_input.mnc ${tmpdir}/norm_input_padded.mnc
 
 input=${tmpdir}/norm_input_padded.mnc
 minc_anlm --short --mt $(nproc) ${input} ${tmpdir}/norm_input_padded_denoise.mnc
@@ -435,81 +568,83 @@ hierarchical_N3 ${input} ${tmpdir}/fgmask.mnc ${tmpdir}/fgmask.mnc 40 2 ${_arg_c
 minc_anlm --short --mt $(nproc) ${tmpdir}/precorrect1.mnc ${tmpdir}/precorrect1_denoise.mnc
 
 # Reconstruct a foreground mask using Otsu thresholding
-minccalc -clobber -unsigned -byte -expression 'A[0]>0?1:0' ${input_denoise} ${tmpdir}/nonzero.mnc
+minccalc -clobber -unsigned -byte -expression 'A[0]>0?1:0' ${tmpdir}/precorrect1_denoise.mnc ${tmpdir}/nonzero.mnc
 ThresholdImage 3 ${tmpdir}/precorrect1_denoise.mnc ${tmpdir}/fgmask.mnc Otsu 4 ${tmpdir}/nonzero.mnc
 ThresholdImage 3 ${tmpdir}/fgmask.mnc ${tmpdir}/fgmask.mnc 1.5 Inf 1 0
 ImageMath 3 ${tmpdir}/fgmask.mnc GetLargestComponent ${tmpdir}/fgmask.mnc
-iMath 3 ${tmpdir}/fgmask.mnc MD ${tmpdir}/fgmask.mnc $(calc "int(${scale_factor}*0.2)") 1 ball 1
+iMath 3 ${tmpdir}/fgmask.mnc MD ${tmpdir}/fgmask.mnc ${fg_dil} 1 ball 1
 ImageMath 3 ${tmpdir}/fgmask.mnc FillHoles ${tmpdir}/fgmask.mnc 2
 ThresholdImage 3 ${tmpdir}/precorrect1_denoise.mnc ${tmpdir}/fgweight.mnc Otsu 4 ${tmpdir}/fgmask.mnc
 ThresholdImage 3 ${tmpdir}/fgweight.mnc ${tmpdir}/fgweight.mnc 1.5 Inf 1 0
 
-ResampleImage 3 ${MODEL} ${tmpdir}/model_downsample.mnc 0.1x0.1x0.1 0
-antsApplyTransforms -d 3 -i ${MODELMASK} -r ${tmpdir}/model_downsample.mnc \
-  -n GenericLabel -o ${tmpdir}/model_mask.mnc
-
+# Round 1: Similarity registration (7-DOF: rigid + isotropic scale) with delayed 2.0 mm brain
+# collar masking (no --mask-all-linear): coarse Rigid runs unmasked for global capture, then
+# Similarity focuses on brain+cranium to match global scale (accommodating 0.75x-1.25x brains)
+# without drifting into far-field jaw/neck/cheeks or dissected-cranium auto-collar artifacts.
 if [[ ${_arg_big_misorientation} == "on" ]]; then
-  # Really rough registration
-  SmoothImage 3 ${tmpdir}/precorrect1_denoise.mnc 0.3 ${tmpdir}/antsAI_subject.mnc 1
-  SmoothImage 3 ${MODEL} 0.3 ${tmpdir}/antsAI_template.mnc 1
-
-  ResampleImageBySpacing 3 ${tmpdir}/antsAI_subject.mnc ${tmpdir}/antsAI_subject.mnc 0.4 0.4 0.4 0
-  ResampleImageBySpacing 3 ${tmpdir}/antsAI_template.mnc ${tmpdir}/antsAI_template.mnc 0.4 0.4 0.4 0
-
-  mincmath -clobber -quiet -clamp -unsigned -short -const2 0 Inf ${tmpdir}/antsAI_subject.mnc ${tmpdir}/clamp.mnc
-  mv ${tmpdir}/clamp.mnc ${tmpdir}/antsAI_subject.mnc
-
-  mincmath -clobber -quiet -clamp -unsigned -short -const2 0 Inf ${tmpdir}/antsAI_template.mnc ${tmpdir}/clamp.mnc
-  mv ${tmpdir}/clamp.mnc ${tmpdir}/antsAI_template.mnc
-
-  antsAI -d 3 -v 1 \
-    -m Mattes[ ${tmpdir}/antsAI_template.mnc,${tmpdir}/antsAI_subject.mnc,32,Random,0.5,1 ] \
-    -t AlignCentersOfMass \
-    -t Similarity[ 0.1 ] \
-    -s [ 45,1 ] \
-    -g [ 10,0x0x0 ] \
-    -p 1 \
-    -c 50 \
-    -o ${tmpdir}/antsAI.mat
-
-  # Register to model to use its foreground mask and FOV
-  antsRegistration_affine_SyN.sh --float --skip-nonlinear \
-    --initial-transform ${tmpdir}/antsAI.mat \
-    --mask-all-linear \
-    --fixed-mask ${tmpdir}/model_mask.mnc \
+  antsRegistration_affine_SyN.sh --clobber --skip-nonlinear \
+    --linear-type similarity \
+    --fixed-mask ${tmpdir}/model_mask_r1.mnc \
+    --far \
     ${tmpdir}/precorrect1_denoise.mnc \
-    ${tmpdir}/model_downsample.mnc \
+    ${reg_model} \
     ${tmpdir}/to_model_
 else
-  antsRegistration_affine_SyN.sh --float --skip-nonlinear \
-    --mask-all-linear \
-    --fixed-mask ${tmpdir}/model_mask.mnc \
+  antsRegistration_affine_SyN.sh --clobber --skip-nonlinear \
+    --linear-type similarity \
+    --fixed-mask ${tmpdir}/model_mask_r1.mnc \
     ${tmpdir}/precorrect1_denoise.mnc \
-    ${tmpdir}/model_downsample.mnc \
+    ${reg_model} \
     ${tmpdir}/to_model_
 fi
 
-mincreshape $(mincbbox -mincreshape ${MODEL}) ${MODEL} ${tmpdir}/model_fov.mnc
+# Build model FOV box covering at least the non-zero model bbox and a 2 mm margin around the
+# atlas brain mask so rigid Round 1 FOV extraction never clips larger/shifted brains
+model_bbox=$(mincbbox -mincreshape ${reg_model})
+mask_bbox=$(mincbbox -mincreshape ${tmpdir}/model_mask_bin.mnc)
+model_dims=$(mincinfo -vardims image ${reg_model})
+model_steps=""
+for _dim in ${model_dims}; do
+  model_steps+="$(mincinfo -attvalue "${_dim}:step" ${reg_model}) "
+done
+fov_reshape_args=$(awk -v mb="${model_bbox}" -v kb="${mask_bbox}" -v st="${model_steps}" 'BEGIN{
+  split(mb, m_tok, " "); split(m_tok[2], ms, ","); split(m_tok[4], mc, ",")
+  split(kb, k_tok, " "); split(k_tok[2], ks, ","); split(k_tok[4], kc, ",")
+  split(st, sp, " ")
+  for (i = 1; i <= 3; i++) {
+    d = sp[i] + 0; if (d < 0) d = -d
+    pad = int(2.0 / d + 0.5)
+    s_lo = ks[i] - pad
+    s_hi = ks[i] + kc[i] + pad
+    m_lo = ms[i] + 0
+    m_hi = ms[i] + mc[i]
+    lo[i] = (m_lo < s_lo) ? m_lo : s_lo
+    hi[i] = (m_hi > s_hi) ? m_hi : s_hi
+    cnt[i] = hi[i] - lo[i]
+  }
+  printf "-start %d,%d,%d -count %d,%d,%d", lo[1], lo[2], lo[3], cnt[1], cnt[2], cnt[3]
+}')
+mincreshape ${fov_reshape_args} ${reg_model} ${tmpdir}/model_fov.mnc
 minccalc -unsigned -byte -expression '1' ${tmpdir}/model_fov.mnc ${tmpdir}/model_fovmask.mnc
 
 # Pad a bunch so we can do an extraction
-volpad -distance $(calc "int(${scale_factor}*5)") ${input} ${tmpdir}/padded_input.mnc
+volpad -distance ${pad_5} ${input} ${tmpdir}/padded_input.mnc
 antsApplyTransforms -d 3 --verbose -n GenericLabel \
   -i ${tmpdir}/model_fovmask.mnc \
   -t [ ${tmpdir}/to_model_0_GenericAffine.xfm,1 ] \
   -o ${tmpdir}/subject_fovmask.mnc \
   -r ${tmpdir}/padded_input.mnc
 
-antsApplyTransforms -d 3 -n GenericLabel \
-  -r ${tmpdir}/padded_input.mnc \
-  -i ${tmpdir}/fgmask.mnc \
-  -o ${tmpdir}/fgmask.mnc
-
 ImageMath 3 ${tmpdir}/padded_input_extracted.mnc m ${tmpdir}/padded_input.mnc ${tmpdir}/subject_fovmask.mnc
 
 # Extract using the FOV
 ExtractRegionFromImageByMask 3 ${tmpdir}/padded_input_extracted.mnc \
   ${tmpdir}/norm_input_extracted_repad.mnc ${tmpdir}/subject_fovmask.mnc 1 0
+
+antsApplyTransforms -d 3 -n GenericLabel \
+  -i ${tmpdir}/fgmask.mnc \
+  -r ${tmpdir}/norm_input_extracted_repad.mnc \
+  -o ${tmpdir}/fgmask.mnc
 
 antsApplyTransforms -d 3 -n GenericLabel \
   -i ${tmpdir}/fgweight.mnc \
@@ -527,24 +662,17 @@ hierarchical_N3 ${input} ${tmpdir}/fgweight.mnc ${tmpdir}/fgweight.mnc 40 2 ${_a
 
 minc_anlm --short --mt $(nproc) ${tmpdir}/precorrect2.mnc ${tmpdir}/precorrect2_denoise.mnc
 
-antsRegistration_affine_SyN.sh --float --clobber --skip-nonlinear \
+# Round 2: Masked --close affine refinement + diffeomorphic SyN using the 0.45 mm dilated collar mask
+antsRegistration_affine_SyN.sh --clobber \
   --initial-transform ${tmpdir}/to_model_0_GenericAffine.xfm \
   --close \
+  --fixed-mask ${tmpdir}/model_mask_dil.mnc \
   --mask-all-linear \
-  --fixed-mask ${tmpdir}/model_mask.mnc \
   ${tmpdir}/precorrect2_denoise.mnc \
-  ${tmpdir}/model_downsample.mnc \
+  ${reg_model} \
   ${tmpdir}/to_model_2_
 
-antsRegistration_affine_SyN.sh --float --skip-linear --clobber \
-  --syn-metric CC[4] \
-  --syn-control 0.1,3,0 \
-  --initial-transform ${tmpdir}/to_model_2_0_GenericAffine.xfm \
-  --fixed-mask ${tmpdir}/model_mask.mnc \
-  ${tmpdir}/precorrect2_denoise.mnc \
-  ${tmpdir}/model_downsample.mnc \
-  ${tmpdir}/to_model_2_
-
+# Propagate the crisp UNDILATED atlas mask back to native subject space
 antsApplyTransforms -d 3 \
   -n GenericLabel \
   -i ${MODELMASK} \
@@ -578,10 +706,27 @@ antsApplyTransforms -d 3 -n GenericLabel \
 
 lsq12_to_lsq6 ${tmpdir}/to_model_2_0_GenericAffine.xfm ${tmpdir}/lsq6.xfm
 
-mincresample -clobber -keep -unsigned -short -tfm_input_sampling -transform ${tmpdir}/transform_to_input.xfm ${tmpdir}/corrected_denoise.mnc \
+output_src=${tmpdir}/corrected_denoise.mnc
+output_mask_src=${tmpdir}/subject_mask_resample.mnc
+if [[ "${unit_ratio}" != "1" ]]; then
+  cp -f "${output_src}" "${tmpdir}/corrected_denoise_origunits.mnc"
+  cp -f "${output_mask_src}" "${tmpdir}/subject_mask_origunits.mnc"
+  for f_restore in "${tmpdir}/corrected_denoise_origunits.mnc" "${tmpdir}/subject_mask_origunits.mnc"; do
+    for ax in xspace yspace zspace; do
+      ax_step=$(mincinfo -attvalue "${ax}:step" "${f_restore}")
+      ax_start=$(mincinfo -attvalue "${ax}:start" "${f_restore}")
+      minc_modify_header -dinsert "${ax}:step=$(awk -v v="${ax_step}" -v u="${unit_ratio}" 'BEGIN{printf "%.10g", v * u}')" "${f_restore}"
+      minc_modify_header -dinsert "${ax}:start=$(awk -v v="${ax_start}" -v u="${unit_ratio}" 'BEGIN{printf "%.10g", v * u}')" "${f_restore}"
+    done
+  done
+  output_src=${tmpdir}/corrected_denoise_origunits.mnc
+  output_mask_src=${tmpdir}/subject_mask_origunits.mnc
+fi
+
+mincresample -clobber -keep -unsigned -short -tfm_input_sampling -transform ${tmpdir}/transform_to_input.xfm ${output_src} \
   ${tmpdir}/output.mnc
 
-mincresample -clobber -keep -near -labels -unsigned -byte -tfm_input_sampling -transform ${tmpdir}/transform_to_input.xfm ${tmpdir}/subject_mask_resample.mnc \
+mincresample -clobber -keep -near -labels -unsigned -byte -tfm_input_sampling -transform ${tmpdir}/transform_to_input.xfm ${output_mask_src} \
   ${tmpdir}/output_mask.mnc
 
 mincresample -clobber -keep -unsigned -short -invert_transform -tfm_input_sampling -transform ${tmpdir}/lsq6.xfm ${tmpdir}/corrected_denoise.mnc \
