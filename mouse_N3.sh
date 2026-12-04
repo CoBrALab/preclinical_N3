@@ -358,6 +358,7 @@ hierarchical_N3() {
   local output=${7}
   local field_output=${8}
   local denoised_input=${9:-}
+  local stop_tol=${10:-${_arg_stop}}
   local tmpdir=$(mktemp -d)
 
   cp ${input} ${tmpdir}/input.mnc
@@ -392,7 +393,7 @@ hierarchical_N3() {
     i=0
     while ((i < cycles)); do
       nu_correct -normalize_field \
-        -stop ${_arg_stop} -distance ${distance} -iterations ${iters} -fwhm ${_arg_fwhm} -shrink 1 -lambda ${_arg_lambda} \
+        -stop ${stop_tol} -distance ${distance} -iterations ${iters} -fwhm ${_arg_fwhm} -shrink 1 -lambda ${_arg_lambda} \
         -mask ${tmpdir}/tmpweight.mnc ${n3input} ${tmpdir}/corrected_${distance}_${i}.mnc
 
       n3input=${tmpdir}/corrected_${distance}_${i}.mnc
@@ -591,9 +592,16 @@ ImageMath 3 ${tmpdir}/fgmask.mnc GetLargestComponent ${tmpdir}/fgmask.mnc
 
 # cp ${tmpdir}/fgmask.mnc $(dirname ${_arg_output})/$(basename ${_arg_output} | extension_strip)_initial_mask.mnc
 
-# Precorrect Round 1 (reuse already-denoised input)
-hierarchical_N3 ${input} ${tmpdir}/fgmask.mnc 40 2 ${_arg_cycles} ${_arg_iters} \
-  ${tmpdir}/precorrect1.mnc ${tmpdir}/precorrect1_field.mnc ${input_denoise}
+# Coarse whole-head precorrection converges cleanly at MNI N3's standard 1e-3 stop
+# tolerance (non-brain tissue oscillates above 1e-5) and respects --distance/--levels/--cycles
+pre_stop=$(awk -v s="${_arg_stop}" 'BEGIN{print (s+0 > 0.001) ? s : "0.001"}')
+pre_levels=$(( _arg_levels < 2 ? _arg_levels : 2 ))
+pre1_cycles=$(( _arg_cycles < 1 ? _arg_cycles : 1 ))
+pre2_cycles=$(( _arg_cycles < 2 ? _arg_cycles : 2 ))
+
+# Precorrect Round 1 (coarse bootstrap for foreground mask + Round 1 registration; reuse denoised input)
+hierarchical_N3 ${input} ${tmpdir}/fgmask.mnc ${_arg_distance} ${pre_levels} ${pre1_cycles} ${_arg_iters} \
+  ${tmpdir}/precorrect1.mnc ${tmpdir}/precorrect1_field.mnc ${input_denoise} ${pre_stop}
 
 ################################################################################
 
@@ -686,9 +694,9 @@ antsApplyTransforms -d 3 -n GenericLabel \
 # Start again using the corrected FOV input
 input=${tmpdir}/norm_input_extracted_repad.mnc
 
-# Precorrect Round 2
-hierarchical_N3 ${input} ${tmpdir}/fgweight.mnc 40 2 ${_arg_cycles} ${_arg_iters} \
-  ${tmpdir}/precorrect2.mnc ${tmpdir}/precorrect2_field.mnc
+# Precorrect Round 2 (coarse head bias field on cropped model FOV; composes with final brain N3)
+hierarchical_N3 ${input} ${tmpdir}/fgweight.mnc ${_arg_distance} ${pre_levels} ${pre2_cycles} ${_arg_iters} \
+  ${tmpdir}/precorrect2.mnc ${tmpdir}/precorrect2_field.mnc "" ${pre_stop}
 
 ################################################################################
 
