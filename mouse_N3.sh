@@ -564,15 +564,45 @@ min_stepsize=$(awk -v a="${dx}" -v b="${dy}" -v c="${dz}" 'BEGIN{
 pad_1p5=$(awk -v sf="${scale_factor}" 'BEGIN{v=int(sf*1.5 + 0.5); if(v<1)v=1; print v}')
 pad_5=$(awk -v sf="${scale_factor}" 'BEGIN{v=int(sf*5 + 0.5); if(v<1)v=1; print v}')
 fg_dil=$(awk -v sf="${scale_factor}" 'BEGIN{v=int(sf*0.2 + 0.5); if(v<1)v=1; print v}')
+fg_open=$(awk -v a="${dx}" -v b="${dy}" -v c="${dz}" 'BEGIN{
+  a=(a<0)?-a:a; b=(b<0)?-b:b; c=(c<0)?-c:c
+  m=a; if(b>m)m=b; if(c>m)m=c
+  v=int(0.4/m + 0.5); if(v<1)v=1; if(v>5)v=5; print v
+}')
 
-# Check if input image is zero-centered
+# Check if input image is zero-centered; normalize using 0.1% histogram cutoff
+# (mincnorm -cutoff expects percent, not fraction)
+is_zero_centered=0
 if [[ $(calc "$(mincstats -quiet -floor 0 -percent ${tmpdir}/reshape2.mnc) < 50") == 1 ]]; then
+  is_zero_centered=1
   echo "Input file appears to be zero-centered, skipping clamping"
-  mincnorm -out_ceil 65535 -out_floor 0 -short -cutoff 0.001 ${tmpdir}/reshape2.mnc ${tmpdir}/norm_input.mnc
+  mincnorm -out_ceil 65535 -out_floor 0 -short -cutoff 0.1 ${tmpdir}/reshape2.mnc ${tmpdir}/norm_input.mnc
 else
   # Clamp above 0 and normalize using 0.1% histogram
   mincmath -unsigned -clamp -const2 0 1.79769e+308 ${tmpdir}/reshape2.mnc ${tmpdir}/clamp.mnc
-  mincnorm -out_ceil 65535 -out_floor 0 -short -cutoff 0.001 ${tmpdir}/clamp.mnc ${tmpdir}/norm_input.mnc
+  mincnorm -out_ceil 65535 -out_floor 0 -short -cutoff 0.1 ${tmpdir}/clamp.mnc ${tmpdir}/norm_input.mnc
+fi
+
+# Detect salt-and-pepper background noise (e.g. unregularized MP2RAGE UNIT1) before padding/denoising:
+# uniform full-range air noise has minimal dark voxels (<15%) and high local high-pass amplitude (>25% > 6000),
+# whereas coherent head tissue has low local noise so 2-class Otsu on local noise cleanly separates the head.
+is_salt_pepper=0
+if (( is_zero_centered == 1 )); then
+  SmoothImage 3 ${tmpdir}/norm_input.mnc 1.0 ${tmpdir}/sp_hp.mnc 0
+  ImageMath 3 ${tmpdir}/sp_res.mnc - ${tmpdir}/norm_input.mnc ${tmpdir}/sp_hp.mnc
+  ImageMath 3 ${tmpdir}/sp_res.mnc abs ${tmpdir}/sp_res.mnc
+  SmoothImage 3 ${tmpdir}/sp_res.mnc 2.5 ${tmpdir}/sp_lnoise.mnc 0
+  pct_dark=$(mincstats -quiet -ceil 2000 -percent ${tmpdir}/norm_input.mnc)
+  pct_hi_noise=$(mincstats -quiet -floor 6000 -percent ${tmpdir}/sp_lnoise.mnc)
+  if [[ $(awk -v d="${pct_dark}" -v n="${pct_hi_noise}" 'BEGIN{print (d < 15 && n > 25) ? 1 : 0}') == 1 ]]; then
+    is_salt_pepper=1
+    echo "Detected salt-and-pepper background noise (dark=${pct_dark}%, high_local_noise=${pct_hi_noise}%); using local-coherence foreground mask"
+    ThresholdImage 3 ${tmpdir}/sp_lnoise.mnc ${tmpdir}/sp_otsu.mnc Otsu 1
+    ThresholdImage 3 ${tmpdir}/sp_otsu.mnc ${tmpdir}/sp_head.mnc -Inf 0.5 1 0
+    ImageMath 3 ${tmpdir}/sp_head.mnc GetLargestComponent ${tmpdir}/sp_head.mnc
+    iMath 3 ${tmpdir}/sp_head.mnc MD ${tmpdir}/sp_head.mnc ${fg_dil} 1 ball 1
+    ImageMath 3 ${tmpdir}/sp_head.mnc FillHoles ${tmpdir}/sp_head.mnc 2
+  fi
 fi
 
 # Pad a little bit to avoid edge effects
@@ -582,13 +612,34 @@ input=${tmpdir}/norm_input_padded.mnc
 minc_anlm --short --mt ${nthreads} ${input} ${tmpdir}/norm_input_padded_denoise.mnc
 input_denoise=${tmpdir}/norm_input_padded_denoise.mnc
 
+# Helper: sever thin phase-encode ghosting chimneys & FOV edge strips via morphological opening
+# before retaining the largest connected component; falls back if opening drops >50% of foreground
+open_fgmask() {
+  local mask="$1"
+  local pre_cnt post_cnt
+  pre_cnt=$(mincstats -quiet -count -floor 0.5 "${mask}")
+  iMath 3 "${tmpdir}/fg_opened.mnc" MO "${mask}" ${fg_open} 1 ball 1
+  ImageMath 3 "${tmpdir}/fg_opened.mnc" GetLargestComponent "${tmpdir}/fg_opened.mnc"
+  post_cnt=$(mincstats -quiet -count -floor 0.5 "${tmpdir}/fg_opened.mnc")
+  if [[ $(awk -v a="${post_cnt}" -v b="${pre_cnt}" 'BEGIN{print (b>0 && a >= 0.5*b) ? 1 : 0}') == 1 ]]; then
+    mv -f "${tmpdir}/fg_opened.mnc" "${mask}"
+  fi
+}
+
 ################################################################################
 
-# Construct a foreground mask using Otsu thresholding
-minccalc -unsigned -byte -expression 'A[0]>0?1:0' ${input_denoise} ${tmpdir}/nonzero.mnc
-ThresholdImage 3 ${input_denoise} ${tmpdir}/fgmask.mnc Otsu 4 ${tmpdir}/nonzero.mnc
-ThresholdImage 3 ${tmpdir}/fgmask.mnc ${tmpdir}/fgmask.mnc 1.5 Inf 1 0
-ImageMath 3 ${tmpdir}/fgmask.mnc GetLargestComponent ${tmpdir}/fgmask.mnc
+# Construct a foreground mask
+if (( is_salt_pepper == 1 )); then
+  mincresample -clobber -quiet -nearest_neighbour -labels -unsigned -byte \
+    -like ${input} ${tmpdir}/sp_head.mnc ${tmpdir}/sp_head_pad.mnc
+  cp -f ${tmpdir}/sp_head_pad.mnc ${tmpdir}/fgmask.mnc
+else
+  minccalc -unsigned -byte -expression 'A[0]>0?1:0' ${input_denoise} ${tmpdir}/nonzero.mnc
+  ThresholdImage 3 ${input_denoise} ${tmpdir}/fgmask.mnc Otsu 4 ${tmpdir}/nonzero.mnc
+  ThresholdImage 3 ${tmpdir}/fgmask.mnc ${tmpdir}/fgmask.mnc 1.5 Inf 1 0
+  ImageMath 3 ${tmpdir}/fgmask.mnc GetLargestComponent ${tmpdir}/fgmask.mnc
+  open_fgmask ${tmpdir}/fgmask.mnc
+fi
 
 # cp ${tmpdir}/fgmask.mnc $(dirname ${_arg_output})/$(basename ${_arg_output} | extension_strip)_initial_mask.mnc
 
@@ -607,15 +658,32 @@ hierarchical_N3 ${input} ${tmpdir}/fgmask.mnc ${_arg_distance} ${pre_levels} ${p
 
 minc_anlm --short --mt ${nthreads} ${tmpdir}/precorrect1.mnc ${tmpdir}/precorrect1_denoise.mnc
 
-# Reconstruct a foreground mask using Otsu thresholding
-minccalc -clobber -unsigned -byte -expression 'A[0]>0?1:0' ${tmpdir}/precorrect1_denoise.mnc ${tmpdir}/nonzero.mnc
-ThresholdImage 3 ${tmpdir}/precorrect1_denoise.mnc ${tmpdir}/fgmask.mnc Otsu 4 ${tmpdir}/nonzero.mnc
-ThresholdImage 3 ${tmpdir}/fgmask.mnc ${tmpdir}/fgmask.mnc 1.5 Inf 1 0
-ImageMath 3 ${tmpdir}/fgmask.mnc GetLargestComponent ${tmpdir}/fgmask.mnc
-iMath 3 ${tmpdir}/fgmask.mnc MD ${tmpdir}/fgmask.mnc ${fg_dil} 1 ball 1
-ImageMath 3 ${tmpdir}/fgmask.mnc FillHoles ${tmpdir}/fgmask.mnc 2
-ThresholdImage 3 ${tmpdir}/precorrect1_denoise.mnc ${tmpdir}/fgweight.mnc Otsu 4 ${tmpdir}/fgmask.mnc
-ThresholdImage 3 ${tmpdir}/fgweight.mnc ${tmpdir}/fgweight.mnc 1.5 Inf 1 0
+# Reconstruct foreground mask and precorrect2 weight mask
+if (( is_salt_pepper == 1 )); then
+  cp -f ${tmpdir}/sp_head_pad.mnc ${tmpdir}/fgmask.mnc
+  mincresample -clobber -quiet -nearest_neighbour -labels -unsigned -byte \
+    -like ${tmpdir}/precorrect1_denoise.mnc ${tmpdir}/fgmask.mnc ${tmpdir}/fgmask_pre1grid.mnc
+  fg_lo=$(mincstats -quiet -pctT 2 -mask ${tmpdir}/fgmask_pre1grid.mnc -mask_binvalue 1 ${tmpdir}/precorrect1_denoise.mnc)
+  fg_hi=$(mincstats -quiet -pctT 98 -mask ${tmpdir}/fgmask_pre1grid.mnc -mask_binvalue 1 ${tmpdir}/precorrect1_denoise.mnc)
+  minccalc -clobber -quiet -unsigned -byte \
+    -expression "A[1]>0.5 && A[0]>0 && A[0]>=${fg_lo} && A[0]<=${fg_hi} ? 1 : 0" \
+    ${tmpdir}/precorrect1_denoise.mnc ${tmpdir}/fgmask_pre1grid.mnc ${tmpdir}/fgweight.mnc
+  # Suppress salt-and-pepper air outside fgmask for Round 1 registration only (final output stays unmasked)
+  minccalc -clobber -quiet -float -expression 'A[1]>0.5 ? A[0] : 0' \
+    ${tmpdir}/precorrect1_denoise.mnc ${tmpdir}/fgmask_pre1grid.mnc ${tmpdir}/precorrect1_reg.mnc
+  reg1_moving=${tmpdir}/precorrect1_reg.mnc
+else
+  minccalc -clobber -unsigned -byte -expression 'A[0]>0?1:0' ${tmpdir}/precorrect1_denoise.mnc ${tmpdir}/nonzero.mnc
+  ThresholdImage 3 ${tmpdir}/precorrect1_denoise.mnc ${tmpdir}/fgmask.mnc Otsu 4 ${tmpdir}/nonzero.mnc
+  ThresholdImage 3 ${tmpdir}/fgmask.mnc ${tmpdir}/fgmask.mnc 1.5 Inf 1 0
+  ImageMath 3 ${tmpdir}/fgmask.mnc GetLargestComponent ${tmpdir}/fgmask.mnc
+  open_fgmask ${tmpdir}/fgmask.mnc
+  iMath 3 ${tmpdir}/fgmask.mnc MD ${tmpdir}/fgmask.mnc ${fg_dil} 1 ball 1
+  ImageMath 3 ${tmpdir}/fgmask.mnc FillHoles ${tmpdir}/fgmask.mnc 2
+  ThresholdImage 3 ${tmpdir}/precorrect1_denoise.mnc ${tmpdir}/fgweight.mnc Otsu 4 ${tmpdir}/fgmask.mnc
+  ThresholdImage 3 ${tmpdir}/fgweight.mnc ${tmpdir}/fgweight.mnc 1.5 Inf 1 0
+  reg1_moving=${tmpdir}/precorrect1_denoise.mnc
+fi
 
 # Round 1: Similarity registration (7-DOF: rigid + isotropic scale) with delayed 2.0 mm brain
 # collar masking (no --mask-all-linear): coarse Rigid runs unmasked for global capture, then
@@ -626,14 +694,14 @@ if [[ ${_arg_big_misorientation} == "on" ]]; then
     --linear-type similarity \
     --fixed-mask ${tmpdir}/model_mask_r1.mnc \
     --far \
-    ${tmpdir}/precorrect1_denoise.mnc \
+    ${reg1_moving} \
     ${reg_model} \
     ${tmpdir}/to_model_
 else
   antsRegistration_affine_SyN.sh --clobber --skip-nonlinear \
     --linear-type similarity \
     --fixed-mask ${tmpdir}/model_mask_r1.mnc \
-    ${tmpdir}/precorrect1_denoise.mnc \
+    ${reg1_moving} \
     ${reg_model} \
     ${tmpdir}/to_model_
 fi
@@ -702,13 +770,23 @@ hierarchical_N3 ${input} ${tmpdir}/fgweight.mnc ${_arg_distance} ${pre_levels} $
 
 minc_anlm --short --mt ${nthreads} ${tmpdir}/precorrect2.mnc ${tmpdir}/precorrect2_denoise.mnc
 
+if (( is_salt_pepper == 1 )); then
+  mincresample -clobber -quiet -nearest_neighbour -labels -unsigned -byte \
+    -like ${tmpdir}/precorrect2_denoise.mnc ${tmpdir}/fgmask.mnc ${tmpdir}/sp_reg2_mask_grid.mnc
+  minccalc -clobber -quiet -float -expression 'A[1]>0.5 ? A[0] : 0' \
+    ${tmpdir}/precorrect2_denoise.mnc ${tmpdir}/sp_reg2_mask_grid.mnc ${tmpdir}/precorrect2_reg.mnc
+  reg2_moving=${tmpdir}/precorrect2_reg.mnc
+else
+  reg2_moving=${tmpdir}/precorrect2_denoise.mnc
+fi
+
 # Round 2: Masked --close affine refinement + diffeomorphic SyN using the 0.45 mm dilated collar mask
 antsRegistration_affine_SyN.sh --clobber \
   --initial-transform ${tmpdir}/to_model_0_GenericAffine.xfm \
   --close \
   --fixed-mask ${tmpdir}/model_mask_dil.mnc \
   --mask-all-linear \
-  ${tmpdir}/precorrect2_denoise.mnc \
+  ${reg2_moving} \
   ${reg_model} \
   ${tmpdir}/to_model_2_
 
@@ -721,8 +799,15 @@ antsApplyTransforms -d 3 \
   -t ${tmpdir}/to_model_2_1_inverse_NL.xfm \
   -o ${tmpdir}/subject_mask.mnc
 
-ThresholdImage 3 ${tmpdir}/precorrect2_denoise.mnc ${tmpdir}/final_weight.mnc Otsu 4 ${tmpdir}/subject_mask.mnc
-ThresholdImage 3 ${tmpdir}/final_weight.mnc ${tmpdir}/final_weight.mnc 1.5 Inf 1 0
+# Contrast-agnostic parenchymal weight mask inside subject_mask: exclude both dark
+# edge/bone/air/ventricle dropouts (<p2) and hyperintense CSF/vessel spikes (>p98)
+mincresample -clobber -quiet -nearest_neighbour -labels -unsigned -byte \
+  -like ${tmpdir}/precorrect2_denoise.mnc ${tmpdir}/subject_mask.mnc ${tmpdir}/subject_mask_pre2grid.mnc
+fw_lo=$(mincstats -quiet -pctT 2 -mask ${tmpdir}/subject_mask_pre2grid.mnc -mask_binvalue 1 ${tmpdir}/precorrect2_denoise.mnc)
+fw_hi=$(mincstats -quiet -pctT 98 -mask ${tmpdir}/subject_mask_pre2grid.mnc -mask_binvalue 1 ${tmpdir}/precorrect2_denoise.mnc)
+minccalc -clobber -quiet -unsigned -byte \
+  -expression "A[1]>0.5 && A[0]>0 && A[0]>=${fw_lo} && A[0]<=${fw_hi} ? 1 : 0" \
+  ${tmpdir}/precorrect2_denoise.mnc ${tmpdir}/subject_mask_pre2grid.mnc ${tmpdir}/final_weight.mnc
 
 hierarchical_N3 ${tmpdir}/precorrect2.mnc ${tmpdir}/final_weight.mnc \
   ${_arg_distance} ${_arg_levels} ${_arg_cycles} ${_arg_iters} \
