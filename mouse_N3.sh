@@ -780,10 +780,14 @@ else
   reg2_moving=${tmpdir}/precorrect2_denoise.mnc
 fi
 
-# Round 2: Masked --close affine refinement + diffeomorphic SyN using the 0.45 mm dilated collar mask
+# Round 2: Masked --close rigid (6-DOF) refinement + diffeomorphic SyN using the 0.45 mm dilated
+# collar mask. Round 1 already solved isotropic scale with the 2.0 mm cranium collar; locking scale
+# in Round 2 prevents both affine Z-collapse and isotropic shrink on low-ventral-contrast scans
+# (e.g. ZTE/SORDINO) while letting SyN handle residual scale and local shape smoothly.
 antsRegistration_affine_SyN.sh --clobber \
   --initial-transform ${tmpdir}/to_model_0_GenericAffine.xfm \
   --close \
+  --linear-type rigid \
   --fixed-mask ${tmpdir}/model_mask_dil.mnc \
   --mask-all-linear \
   ${reg2_moving} \
