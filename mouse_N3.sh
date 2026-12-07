@@ -350,25 +350,34 @@ lsq12_to_lsq6() {
 hierarchical_N3() {
   local input=${1}
   local weight=${2}
-  local fovmask=${3}
-  local starting_distance=${4}
-  local n3_levels=${5}
-  local cycles=${6}
-  local iters=${7}
-  local output=${8}
-  local field_output=${9}
+  local starting_distance=${3}
+  local n3_levels=${4}
+  local cycles=${5}
+  local iters=${6}
+  local output=${7}
+  local field_output=${8}
   local tmpdir=$(mktemp -d)
 
   cp ${input} ${tmpdir}/input.mnc
   input=${tmpdir}/input.mnc
 
   minc_anlm --short --mt $(nproc) ${input} ${tmpdir}/denoised.mnc
-  ResampleImage 3 ${tmpdir}/denoised.mnc ${tmpdir}/isoinput.mnc ${_arg_isostep}x${_arg_isostep}x${_arg_isostep} 0 1 3
+  # Cubic BSpline resampling in float with non-negative clamp (preserves sharp
+  # tissue histograms for N3 deconvolution while avoiding NearestNeighbor aliasing
+  # and uint16 modulo wraparound when precorrected intensities exceed 65535)
+  ResampleImage 3 ${tmpdir}/denoised.mnc ${tmpdir}/isoinput_raw.mnc ${_arg_isostep}x${_arg_isostep}x${_arg_isostep} 0 4 6
+  mincmath -clobber -quiet -clamp -const2 0 Inf ${tmpdir}/isoinput_raw.mnc ${tmpdir}/isoinput.mnc
   n3input=${tmpdir}/isoinput.mnc
 
   minccalc -clobber -unsigned -byte -expression 'A[0]>1?1:0' ${tmpdir}/isoinput.mnc ${tmpdir}/nonzero.mnc
   antsApplyTransforms -d 3 -i ${weight} -o ${tmpdir}/tmpweight.mnc -r ${n3input} -n GenericLabel
   ImageMath 3 ${tmpdir}/tmpweight.mnc m ${tmpdir}/tmpweight.mnc ${tmpdir}/nonzero.mnc
+
+  # Native-grid estimation mask matching the region where N3 splines are constrained
+  mincresample -clobber -quiet -nearest_neighbour -labels -unsigned -byte \
+    -like ${input} ${weight} ${tmpdir}/eval_weight.mnc
+  minccalc -clobber -unsigned -byte -expression 'A[0]>0.5 && A[1]>1 ? 1 : 0' \
+    ${tmpdir}/eval_weight.mnc ${input} ${tmpdir}/eval_mask.mnc
 
   distance=${starting_distance}
 
@@ -388,15 +397,29 @@ hierarchical_N3() {
     ((++j))
   done
 
-  for file in ${tmpdir}/*imp; do
-    echo evaluate_field -unsigned -double -clobber -like ${input} ${file} ${tmpdir}/$(basename ${file} .imp)_field.mnc
+  # Evaluate each .imp strictly inside eval_mask and enforce a 0.1 floor (matching
+  # nu_evaluate) so linear-space B-spline overshoot cannot cross zero or flip sign
+  for file in ${tmpdir}/*.imp; do
+    local base
+    base=$(basename "${file}" .imp)
+    echo "evaluate_field -double -clobber -mask ${tmpdir}/eval_mask.mnc -like ${input} ${file} ${tmpdir}/${base}_raw.mnc && minccalc -clobber -quiet -double -expression 'A[1]>0.5 ? (A[0]<0.1 ? 0.1 : A[0]) : 1.0' ${tmpdir}/${base}_raw.mnc ${tmpdir}/eval_mask.mnc ${tmpdir}/${base}_field.mnc"
   done | parallel -j $(nproc)
 
-  mincmath -clobber -unsigned -double -mult ${tmpdir}/*_field.mnc ${tmpdir}/field_combined.mnc
+  local field_files=(${tmpdir}/*_field.mnc)
+  if (( ${#field_files[@]} == 1 )); then
+    cp -f "${field_files[0]}" ${tmpdir}/field_combined_raw.mnc
+  else
+    mincmath -clobber -double -mult "${field_files[@]}" ${tmpdir}/field_combined_raw.mnc
+  fi
+  minccalc -clobber -quiet -double -expression 'A[1]>0.5 ? (A[0]<0.1 ? 0.1 : A[0]) : 1.0' \
+    ${tmpdir}/field_combined_raw.mnc ${tmpdir}/eval_mask.mnc ${tmpdir}/field_combined.mnc
 
-  correct_field ${tmpdir}/field_combined.mnc ${fovmask} ${tmpdir}/field_combined_correct.mnc
+  # Harmonically extrapolate outward strictly from eval_mask (maximum principle preserves >= 0.1)
+  correct_field ${tmpdir}/field_combined.mnc ${tmpdir}/eval_mask.mnc ${tmpdir}/field_combined_correct_raw.mnc
+  minccalc -clobber -quiet -double -expression 'clamp(A[0],0.1,1e9)' \
+    ${tmpdir}/field_combined_correct_raw.mnc ${tmpdir}/field_combined_correct.mnc
 
-  minccalc -clobber -unsigned -int -expression "A[0]/A[1]" ${input} \
+  minccalc -clobber -float -expression 'clamp(A[0]/A[1],0,1e9)' ${input} \
     ${tmpdir}/field_combined_correct.mnc ${output}
 
   cp -f ${tmpdir}/field_combined_correct.mnc ${field_output}
@@ -561,7 +584,7 @@ ImageMath 3 ${tmpdir}/fgmask.mnc GetLargestComponent ${tmpdir}/fgmask.mnc
 # cp ${tmpdir}/fgmask.mnc $(dirname ${_arg_output})/$(basename ${_arg_output} | extension_strip)_initial_mask.mnc
 
 # Precorrect Round 1
-hierarchical_N3 ${input} ${tmpdir}/fgmask.mnc ${tmpdir}/fgmask.mnc 40 2 ${_arg_cycles} ${_arg_iters} ${tmpdir}/precorrect1.mnc ${tmpdir}/precorrect1_field.mnc
+hierarchical_N3 ${input} ${tmpdir}/fgmask.mnc 40 2 ${_arg_cycles} ${_arg_iters} ${tmpdir}/precorrect1.mnc ${tmpdir}/precorrect1_field.mnc
 
 ################################################################################
 
@@ -655,7 +678,7 @@ antsApplyTransforms -d 3 -n GenericLabel \
 input=${tmpdir}/norm_input_extracted_repad.mnc
 
 # Precorrect Round 2
-hierarchical_N3 ${input} ${tmpdir}/fgweight.mnc ${tmpdir}/fgweight.mnc 40 2 ${_arg_cycles} ${_arg_iters} \
+hierarchical_N3 ${input} ${tmpdir}/fgweight.mnc 40 2 ${_arg_cycles} ${_arg_iters} \
   ${tmpdir}/precorrect2.mnc ${tmpdir}/precorrect2_field.mnc
 
 ################################################################################
@@ -684,7 +707,7 @@ antsApplyTransforms -d 3 \
 ThresholdImage 3 ${tmpdir}/precorrect2_denoise.mnc ${tmpdir}/final_weight.mnc Otsu 4 ${tmpdir}/subject_mask.mnc
 ThresholdImage 3 ${tmpdir}/final_weight.mnc ${tmpdir}/final_weight.mnc 1.5 Inf 1 0
 
-hierarchical_N3 ${tmpdir}/precorrect2.mnc ${tmpdir}/final_weight.mnc ${tmpdir}/fgmask.mnc \
+hierarchical_N3 ${tmpdir}/precorrect2.mnc ${tmpdir}/final_weight.mnc \
   ${_arg_distance} ${_arg_levels} ${_arg_cycles} ${_arg_iters} \
   ${tmpdir}/corrected.mnc ${tmpdir}/correct_field.mnc
 
