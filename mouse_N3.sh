@@ -282,6 +282,7 @@ failure_handler() {
 trap 'failure_handler "${BASH_LINENO[*]}" "$LINENO" "${FUNCNAME[*]:-script}" "$?" "$BASH_COMMAND"' ERR
 
 tmpdir=$(mktemp -d)
+nthreads=${ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS:-${OMP_NUM_THREADS:-$(nproc)}}
 
 # Setup exit trap for cleanup, don't do if debug
 function finish() {
@@ -356,12 +357,17 @@ hierarchical_N3() {
   local iters=${6}
   local output=${7}
   local field_output=${8}
+  local denoised_input=${9:-}
   local tmpdir=$(mktemp -d)
 
   cp ${input} ${tmpdir}/input.mnc
   input=${tmpdir}/input.mnc
 
-  minc_anlm --short --mt $(nproc) ${input} ${tmpdir}/denoised.mnc
+  if [[ -n "${denoised_input}" && -r "${denoised_input}" ]]; then
+    cp "${denoised_input}" ${tmpdir}/denoised.mnc
+  else
+    minc_anlm --short --mt ${nthreads} ${input} ${tmpdir}/denoised.mnc
+  fi
   # Cubic BSpline resampling in float with non-negative clamp (preserves sharp
   # tissue histograms for N3 deconvolution while avoiding NearestNeighbor aliasing
   # and uint16 modulo wraparound when precorrected intensities exceed 65535)
@@ -403,7 +409,7 @@ hierarchical_N3() {
     local base
     base=$(basename "${file}" .imp)
     echo "evaluate_field -double -clobber -mask ${tmpdir}/eval_mask.mnc -like ${input} ${file} ${tmpdir}/${base}_raw.mnc && minccalc -clobber -quiet -double -expression 'A[1]>0.5 ? (A[0]<0.1 ? 0.1 : A[0]) : 1.0' ${tmpdir}/${base}_raw.mnc ${tmpdir}/eval_mask.mnc ${tmpdir}/${base}_field.mnc"
-  done | parallel -j $(nproc)
+  done | parallel -j ${nthreads}
 
   local field_files=(${tmpdir}/*_field.mnc)
   if (( ${#field_files[@]} == 1 )); then
@@ -419,8 +425,10 @@ hierarchical_N3() {
   minccalc -clobber -quiet -double -expression 'clamp(A[0],0.1,1e9)' \
     ${tmpdir}/field_combined_correct_raw.mnc ${tmpdir}/field_combined_correct.mnc
 
-  minccalc -clobber -float -expression 'clamp(A[0]/A[1],0,1e9)' ${input} \
-    ${tmpdir}/field_combined_correct.mnc ${output}
+  if [[ -n "${output}" && "${output}" != "none" ]]; then
+    minccalc -clobber -float -expression 'clamp(A[0]/A[1],0,1e9)' ${input} \
+      ${tmpdir}/field_combined_correct.mnc ${output}
+  fi
 
   cp -f ${tmpdir}/field_combined_correct.mnc ${field_output}
   rm -rf ${tmpdir}
@@ -570,7 +578,7 @@ fi
 volpad -distance ${pad_1p5} ${tmpdir}/norm_input.mnc ${tmpdir}/norm_input_padded.mnc
 
 input=${tmpdir}/norm_input_padded.mnc
-minc_anlm --short --mt $(nproc) ${input} ${tmpdir}/norm_input_padded_denoise.mnc
+minc_anlm --short --mt ${nthreads} ${input} ${tmpdir}/norm_input_padded_denoise.mnc
 input_denoise=${tmpdir}/norm_input_padded_denoise.mnc
 
 ################################################################################
@@ -583,12 +591,13 @@ ImageMath 3 ${tmpdir}/fgmask.mnc GetLargestComponent ${tmpdir}/fgmask.mnc
 
 # cp ${tmpdir}/fgmask.mnc $(dirname ${_arg_output})/$(basename ${_arg_output} | extension_strip)_initial_mask.mnc
 
-# Precorrect Round 1
-hierarchical_N3 ${input} ${tmpdir}/fgmask.mnc 40 2 ${_arg_cycles} ${_arg_iters} ${tmpdir}/precorrect1.mnc ${tmpdir}/precorrect1_field.mnc
+# Precorrect Round 1 (reuse already-denoised input)
+hierarchical_N3 ${input} ${tmpdir}/fgmask.mnc 40 2 ${_arg_cycles} ${_arg_iters} \
+  ${tmpdir}/precorrect1.mnc ${tmpdir}/precorrect1_field.mnc ${input_denoise}
 
 ################################################################################
 
-minc_anlm --short --mt $(nproc) ${tmpdir}/precorrect1.mnc ${tmpdir}/precorrect1_denoise.mnc
+minc_anlm --short --mt ${nthreads} ${tmpdir}/precorrect1.mnc ${tmpdir}/precorrect1_denoise.mnc
 
 # Reconstruct a foreground mask using Otsu thresholding
 minccalc -clobber -unsigned -byte -expression 'A[0]>0?1:0' ${tmpdir}/precorrect1_denoise.mnc ${tmpdir}/nonzero.mnc
@@ -683,7 +692,7 @@ hierarchical_N3 ${input} ${tmpdir}/fgweight.mnc 40 2 ${_arg_cycles} ${_arg_iters
 
 ################################################################################
 
-minc_anlm --short --mt $(nproc) ${tmpdir}/precorrect2.mnc ${tmpdir}/precorrect2_denoise.mnc
+minc_anlm --short --mt ${nthreads} ${tmpdir}/precorrect2.mnc ${tmpdir}/precorrect2_denoise.mnc
 
 # Round 2: Masked --close affine refinement + diffeomorphic SyN using the 0.45 mm dilated collar mask
 antsRegistration_affine_SyN.sh --clobber \
@@ -709,16 +718,20 @@ ThresholdImage 3 ${tmpdir}/final_weight.mnc ${tmpdir}/final_weight.mnc 1.5 Inf 1
 
 hierarchical_N3 ${tmpdir}/precorrect2.mnc ${tmpdir}/final_weight.mnc \
   ${_arg_distance} ${_arg_levels} ${_arg_cycles} ${_arg_iters} \
-  ${tmpdir}/corrected.mnc ${tmpdir}/correct_field.mnc
+  none ${tmpdir}/correct_field.mnc ${tmpdir}/precorrect2_denoise.mnc
 
 ################################################################################
 
-# Correct the original input brain to have mean 32767
-origmean=$(mincstats -mean -quiet -mask ${tmpdir}/subject_mask.mnc -mask_binvalue 1 ${input})
-minccalc -clobber -unsigned -int -expression "clamp(((A[0]/${origmean})/(A[1]*A[2]))*32767,0,65535)" \
-  ${input} ${tmpdir}/precorrect2_field.mnc ${tmpdir}/correct_field.mnc ${tmpdir}/corrected.mnc
+# Apply combined bias field first, then scale so post-correction brain mean is 32767
+minccalc -clobber -float -expression "clamp(A[0]/clamp(A[1]*A[2],0.05,1e9),0,1e9)" \
+  ${input} ${tmpdir}/precorrect2_field.mnc ${tmpdir}/correct_field.mnc ${tmpdir}/corrected_raw.mnc
+mincresample -clobber -quiet -nearest_neighbour -labels -unsigned -byte \
+  -like ${tmpdir}/corrected_raw.mnc ${tmpdir}/subject_mask.mnc ${tmpdir}/subject_mask_corrgrid.mnc
+corrmean=$(mincstats -mean -quiet -mask ${tmpdir}/subject_mask_corrgrid.mnc -mask_binvalue 1 ${tmpdir}/corrected_raw.mnc)
+minccalc -clobber -unsigned -int -expression "clamp((A[0]/${corrmean})*32767,0,65535)" \
+  ${tmpdir}/corrected_raw.mnc ${tmpdir}/corrected.mnc
 
-minc_anlm --short --mt $(nproc) ${tmpdir}/corrected.mnc ${tmpdir}/corrected_denoise.mnc
+minc_anlm --short --mt ${nthreads} ${tmpdir}/corrected.mnc ${tmpdir}/corrected_denoise.mnc
 mincmath -clamp -const2 0 Inf ${tmpdir}/corrected_denoise.mnc ${tmpdir}/corrected_denoise_clamp.mnc
 mv -f ${tmpdir}/corrected_denoise_clamp.mnc ${tmpdir}/corrected_denoise.mnc
 
